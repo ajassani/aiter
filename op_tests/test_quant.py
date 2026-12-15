@@ -17,6 +17,8 @@ from aiter.jit.utils.chip_info import get_gfx
 from aiter.ops.quant import (
     dynamic_per_group_scaled_quant,
     fused_dynamic_mx_quant_moe_sort,
+    per_1x32_f8_scale_f8_quant,
+    per_1x32_mx_quant_hip,
 )
 from aiter.test_common import (
     benchmark,
@@ -221,6 +223,26 @@ def test_quant_1x128_e8m0(m, n, q_dtype, h_dtype, shuffle, strided):
     out_err = int((out.view(torch.uint8) != ref_out).sum())
     assert scale_err == 0 and out_err == 0, f"{scale_err=} {out_err=}"
     return {"us": us}
+
+
+def test_quant_1x32_fp32(h_dtype):
+    """The default FP32 scales must match HIP, including zero and tiny groups."""
+    gen = torch.Generator(device="cuda").manual_seed(42)
+    x = torch.randn((64, 1024), device="cuda", dtype=h_dtype, generator=gen)
+    x[0, :32] = 0
+    x[0, 32:64] = -400
+    if h_dtype == torch.bfloat16:
+        x[0, 64:96] = 1e-12
+
+    ref, ref_scale = per_1x32_f8_scale_f8_quant(x)
+    out, scale = per_1x32_mx_quant_hip(
+        x, quant_dtype=dtypes.fp8, scale_type=dtypes.fp32
+    )
+    assert torch.isfinite(ref.float()).all()
+    torch.testing.assert_close(ref_scale, scale, rtol=0, atol=0)
+    torch.testing.assert_close(
+        ref.view(torch.uint8), out.view(torch.uint8), rtol=0, atol=0
+    )
 
 
 def _mx32_indices(rows, scale_n):
@@ -632,7 +654,7 @@ d_quant_e8m0 = {
     "fp8_1x128_e8m0": dtypes.fp8,
     "fp4_1x128_e8m0": dtypes.fp4x2,
 }
-d_quant_special = ["fp8_mx_nonfinite"]
+d_quant_special = ["fp8_mx_nonfinite", "fp8_1x32_fp32"]
 # Odd M, the paired-store and TDM tile paths.
 E8M0_SHAPES = [
     (1, 7168),
@@ -660,6 +682,10 @@ args = parser.parse_args()
 list_quant = [d_quant[key] for key in args.quant if key in d_quant]
 list_n = args.n or [4096, 8192]
 list_m = args.m or [1, 2, 16, 32, 64, 128, 192, 256, 512, 1024, 16384, 163840]
+
+if "fp8_1x32_fp32" in args.quant:
+    for h_dtype in args.dtype:
+        test_quant_1x32_fp32(h_dtype)
 
 for (q_type, q_dtype), h_dtype in itertools.product(list_quant, args.dtype):
     if q_type == aiter.QuantType.per_Token:

@@ -305,9 +305,6 @@ def per_1x32_f8_scale_f8_quant(
 ):
     assert quant_dtype == dtypes.fp8
     block_size = 32
-    dtypeMax = 448.0
-    MAX_POW2 = int(torch.log2(torch.tensor(dtypeMax, dtype=torch.float32)).item())
-    dtypeMax = 2.0**MAX_POW2
 
     shape_original = x.shape
     x = x.view(-1, shape_original[-1])
@@ -316,10 +313,11 @@ def per_1x32_f8_scale_f8_quant(
     x = x.view(-1, block_size)
     max_abs = torch.amax(torch.abs(x.float()), 1)
 
-    # fp8e8m0fnu_from_fp32_value
     if scale_type == dtypes.fp32:
-        scale_f32 = max_abs / dtypeMax
-        scale_e8m0_biased = None
+        # Match HIP's amax floor and reciprocal multiply, including FP8 ties.
+        fp8_max = torch.finfo(quant_dtype).max
+        scale_f32 = max_abs.clamp_min(1e-10) * (1.0 / fp8_max)
+        y = x.float() * scale_f32.reciprocal().view(-1, 1)
     else:
         # Route the e8m0 path through the centralized MX scale API so this
         # reference honors MX_DEFAULT_ROUND_MODE (RoundUp / RCEIL =
@@ -334,8 +332,8 @@ def per_1x32_f8_scale_f8_quant(
             max_abs, mode=MX_DEFAULT_ROUND_MODE, dtype=fp8_mx_dtype
         )
         scale_f32 = fp4_utils.e8m0_to_f32(scale_e8m0_biased)
+        y = x.float() / scale_f32.view(-1, 1)
 
-    y = x.float() / scale_f32.view(-1, 1)
     y = y.view(*shape_original[:-1], -1)
     if scale_type == dtypes.fp32:
         scale = scale_f32.view(m, -1)
